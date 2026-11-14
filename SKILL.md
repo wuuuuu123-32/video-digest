@@ -49,10 +49,18 @@ node D:\dsh\config\video-digest\watch-video.mjs "<视频链接>"
 
 ## 硬规则（踩过的坑，别重踩）
 
-- ❗**B站字幕必须登录**才拿得到。cookie 已存在 `video-digest\cookies.txt`，脚本自动使用
+- ❗**B站字幕必须登录**才拿得到。cookie 已存在 `video-digest\cookies.txt`，脚本自动使用。
+  脚本会先查 `nav.code` 再查 `isLogin`：风控（-352）报接口错误，只有明确未登录才提示扫码；
+  要字幕的默认用法会 **exit 2** 并打印修复命令，**不再把它当成「视频没有字幕」**
+  （2026-11-14 修：以前失效时会静默输出「B站返回空列表」，看起来像视频没字幕，实际是登录过期）。
+  明确带了 `--frames` / `--at`（只看画面）时不会中断，会继续抽帧，最后仍以 exit 2 标出「本次没有字幕」
+- ❗**退出码要分开读**：0 = 拿到字幕或确认视频确实没字幕；2 = 登录失效（只此一种）；1 = 取字幕/下载/抽帧**失败**。
+  看到 1 不能说「视频没字幕」——`meta.json` 里 `subtitleError` / `login` 会写明原因。cookies.txt 为空、nav 风控、字幕 JSON 拉取失败都走 1
+- ❗**b23.tv 短链也能取字幕**：脚本等 yt-dlp 解析出真实 BV 后再补做登录自检和 wbi 取字幕；多 P 链接（`?p=2`）用对应分 P 的 cid
+- ❗本次没拿到字幕时，脚本会删掉目录里上一次的 `transcript.md`，避免旧字幕被当成本次结果；读到「有 transcript.md」也要先看退出码
 - ❗**yt-dlp 拿不到 B站字幕**（它报 `subtitles=[]`）。抽 34 个视频实测：yt-dlp 说 0 个有字幕，直接调 B站 API 实际 20 个有。字幕是本工具自己实现 **wbi 签名直连** `x/player/wbi/v2` 拿的。
   **不要**试图用 `yt-dlp --write-auto-subs` 去解决 B站字幕问题
-- ❗B站约 **40% 视频没有 AI 字幕**（本次实测 14/34）。这时只能靠画面硬字幕读，效果明显下降 —— **要主动把这一点告诉用户**，别假装读全了
+- ❗B站约 **40% 视频没有 AI 字幕**（本次实测 14/34；登录态正常时才成立）。这时只能靠画面硬字幕读，效果明显下降 —— **要主动把这一点告诉用户**，别假装读全了
 - ❗**别用官方 `yt-dlp.exe`**：它是 PyInstaller onefile，在 DSH 沙箱里必然报
   `[PYI-xxxxx:ERROR] Failed to create parent directory structure.`。要用 `bin\yt-dlp`（zipapp + anaconda Python）
 - ❗脚本里这些看着多余的代码**别删**，都是沙箱逼出来的：
@@ -63,12 +71,12 @@ node D:\dsh\config\video-digest\watch-video.mjs "<视频链接>"
 
 ## cookie 过期怎么办（约 1 个月一次）
 
+直接跑（依赖路径已内置，不用再设 PYTHONPATH）：
+
 ```powershell
-$env:PYTHONIOENCODING='utf-8'
-$env:PYTHONPATH='D:\dsh\config\video-digest\pylibs'
 & D:\anaconda3\python.exe D:\dsh\config\video-digest\bili-login.py
 ```
 
-**后台跑**（它会等扫码，约 180 秒），出现 `QR_READY` 后把 `out\bili-qr.png` 用 `vision_present` 给用户扫。
-成功标志：日志出现 `COOKIE_SAVED`，且 cookie 里有 `SESSDATA`。
+**二维码会自动以置顶窗口弹到桌面**，手机 B站 App 扫码确认即可；窗口里的状态会跟着变（等待扫码 / 已扫码 / 登录成功）。
+成功标志：日志出现 `COOKIE_SAVED`，且 cookie 里有 `SESSDATA`；成功后窗口自动关闭。
 二维码 3 分钟过期，用户说看不到或过期就重跑一次。

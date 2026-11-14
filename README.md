@@ -10,7 +10,7 @@ LLM 读不了视频流，只能降维。本工具走两条通道，**两条是�
 
 | 通道 | 产出 | 覆盖 |
 |---|---|---|
-| 字幕 | `transcript.md`，带时间戳全文 | B站约 60% 视频有 AI 字幕 |
+| 字幕 | `transcript.md`，带时间戳全文 | B站约 56% 到 60% 视频有 AI 字幕；教程/插件类实测 93% |
 | 关键帧 | `sheets/*.jpg`，每张 12 格拼图 | 100%，且能补字幕的错 |
 
 实测的例子：某个 DSH 插件榜单视频，AI 字幕把 `dsh-univer-office` 听成 `Dsa h university office`，
@@ -35,24 +35,21 @@ LLM 读不了视频流，只能降维。本工具走两条通道，**两条是�
 
 ### 首次扫码登录
 
-扫码登录需要额外安装 `requests` 和 `qrcode`（含 Pillow 图片支持）。它们只用于扫码并生成登录二维码；运行视频处理流程本身不需要这些包。请在仓库根目录按平台执行：
-
-**Windows (PowerShell)**
+扫码登录需要额外安装 `requests` 和 `qrcode`（含 Pillow 图片支持）。它们只用于扫码并生成登录二维码；运行视频处理流程本身不需要这些包。
 
 ```powershell
+# 只需装一次，装进仓库的 pylibs/（脚本会自动把这个目录加进 sys.path）
 python -m pip install --target .\pylibs "qrcode[pil]" requests
-$env:PYTHONPATH = "$PWD\pylibs"
+
+# 直接跑；二维码会自动以置顶窗口弹到桌面
 python bili-login.py
 ```
 
-**macOS / Linux**
+`bili-login.py` 会把二维码放大到约 560px，用 tkinter 置顶窗口显示，并在窗口里实时更新状态（等待扫码 → 已扫码待确认 → 登录成功），成功后自动关窗。窗口会按屏幕尺寸缩放，小屏也不会超出屏幕。没有 tkinter / 图形环境时退回系统默认看图程序打开 `out/bili-qr.png`。
 
-```sh
-python3 -m pip install --target ./pylibs 'qrcode[pil]' requests
-PYTHONPATH="$PWD/pylibs" python3 bili-login.py
-```
+二维码轮询在后台线程里跑，所以慢网时窗口也能拖动、关闭；你中途关掉窗口，轮询仍会继续到 180 秒超时（状态会打印在终端）。登录成功但没拿到 `SESSDATA` 时**不会覆盖**原有 `cookies.txt`，退出码 4。
 
-首次运行会生成 `out/bili-qr.png`，用手机 B站 App 扫码。之后 cookie 过期需要重新登录时，设置好 `PYTHONPATH` 后再次运行 `python bili-login.py`（macOS/Linux 使用 `python3`）。
+不再需要设置 `PYTHONPATH`。cookie 过期（约 1 个月）时重跑同一条命令即可。
 
 ### 处理视频
 
@@ -71,10 +68,21 @@ node watch-video.mjs "https://www.bilibili.com/video/BVxxxxxxxxxx"
 
 产出在 `out/<BV号>/`：`transcript.md`、`sheets/sheet-NN.jpg`、`meta.json`、`run.log`。
 
+退出码：
+
+| 码 | 含义 |
+|---|---|
+| 0 | 正常结束：拿到字幕，或确认视频确实没有字幕 |
+| 1 | 运行有问题：取字幕失败（网络 / 风控 / 字幕 JSON / cookies.txt 为空）、下载失败或抽帧失败。**不要据此推断「视频没有字幕」** |
+| 2 | B站登录态失效（只有这一种情况用 2；显式带 `--frames` / `--at` 时会继续抽帧，但最后仍以 2 结束，`meta.json` 标 `login: "expired"`） |
+
+本次没拿到字幕时会删掉目录里上一次留下的 `transcript.md`，避免把旧字幕当成本次结果。
+
 ## 已知限制
 
-- B站约 **40% 的视频没有 AI 字幕**，这时只能靠画面硬字幕读，效果明显下降
+- B站约 **40% 的视频没有 AI 字幕**，这时只能靠画面硬字幕读，效果明显下降（这是登录态正常时的统计）
 - cookie 约 1 个月过期，重跑 `bili-login.py` 即可
+- 登录失效**不会再被当成「视频没有字幕」**：脚本先查 `nav.code`，只有 `-101`（账号未登录）判失效；`-352` 风控、`-500` 服务异常会报「nav 接口失败」，不会误导你去扫码
 - 「B站字幕」这条链是自己实现 **wbi 签名**直连 `x/player/wbi/v2` 的，B站改接口就会断
 
 ## 为什么用 zipapp 而不是官方 yt-dlp.exe

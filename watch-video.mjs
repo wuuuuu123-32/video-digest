@@ -22,6 +22,9 @@
  *   - B站不登录拿不到任何字幕；登录后 **yt-dlp 依然拿不到**（报 subtitles=[]/automatic_captions=[]）。
  *     抽 34 个视频验证：yt-dlp 说 0 个有字幕，直接调 B站 API 实际 20 个有 ai-zh 字幕。
  *     所以字幕走 x/player/wbi/v2（wbi 签名）+ aisubtitle.hdslb.com 的 JSON，不走 yt-dlp。
+ *   - ❗未登录时 player/wbi/v2 返回 code 0 + 空列表 + need_login_subtitle=true（2026-11-14 实测）。
+ *     不读这个字段就会把「登录过期」误报成「视频没有字幕」。所以取字幕前先查 nav.isLogin，
+ *     失效直接 exit 2 并提示扫码，不再静默当成没有字幕。
  *   - 没字幕的视频很常见（本次 14/34），此时只能靠画面硬字幕或音频转写。
  *
  * 用法：
@@ -147,6 +150,20 @@ function parseNetscapeCookies(file) {
   return jar;
 }
 
+/** 登录态失效：单独一个类型，main 里要直接 exit 2，不能降级成「没字幕」 */
+const LOGIN_CMD = `"${findPython()}" "${path.join(HERE, 'bili-login.py')}"`;
+class LoginExpiredError extends Error {
+  constructor(uid) {
+    super(
+      `B站登录态已失效：登录 cookie 记录的是 UID ${uid || '未知'}，服务端回答「未登录」。\n` +
+      '这不是「视频没有字幕」——换成有效登录态后，同一个视频通常就有 ai-zh 字幕。\n' +
+      '修复（二维码会自动弹到桌面上，手机 B站 App 扫码确认后重跑本命令）：\n' +
+      `  ${LOGIN_CMD}`
+    );
+    this.name = 'LoginExpiredError';
+  }
+}
+
 // wbi 签名的固定重排表（与 B站前端同一张）
 const MIXIN_TAB = [
   46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
@@ -167,18 +184,29 @@ function wbiQuery(params, imgKey, subKey) {
 }
 
 /** 拉 B站字幕：返回 {cues, lang, kind} 或 {cues:null, probe} */
-async function fetchBiliSubs(bv, cookieFile) {
+async function fetchBiliSubs(bv, cookieFile, pIdx = 1) {
   const jar = parseNetscapeCookies(cookieFile);
   const cookie = Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; ');
-  if (!cookie) return null;
+  // ❗空/损坏的 cookies.txt 不能当成「没有字幕」：这是配置问题，必须报错，
+  //   否则又是一条「把取字幕失败说成视频没字幕」的路径（2026-11-14 二次会审指出）。
+  if (!cookie) throw new Error(`cookies.txt 里没有可用的 cookie（${cookieFile}），请重新跑 bili-login.py`);
   const H = { 'User-Agent': UA, Referer: 'https://www.bilibili.com/', Cookie: cookie };
   const get = async (u) => (await fetch(u, { headers: H })).json();
 
   const view = await get(`https://api.bilibili.com/x/web-interface/view?bvid=${bv}`);
   if (view.code !== 0) throw new Error('view 接口失败: ' + view.message);
-  const cid = view.data.cid;
+  // 多 P 视频：cid 必须对应用户指定的 p，否则拿的是 P1 的字幕
+  const page = (view.data.pages || []).find((p) => p.page === pIdx);
+  const cid = page ? page.cid : view.data.cid;
 
   const nav = await get('https://api.bilibili.com/x/web-interface/nav');
+  // ❗nav 的 code 要分开看：-101「账号未登录」才是登录过期；-352 是风控、-500 是服务端异常，
+  //   这些**不是**登录过期，不能误导用户去扫码（2026-11-14 会审指出后被这一条实测修正）。
+  if (nav.code === -101) throw new LoginExpiredError(jar.DedeUserID);
+  if (nav.code !== 0) throw new Error(`nav 接口失败（code ${nav.code}：${nav.message || '未知'}），暂时无法判断登录态`);
+  // 只有 code 0 且 isLogin 不为 true 才是真·未登录；此时 data 里没有 wbi_img，必须在这里拦住，
+  // 否则后面读 wi.img_url 会抛 TypeError，被当成普通「取字幕失败」吞掉。
+  if (!nav.data || nav.data.isLogin !== true) throw new LoginExpiredError(jar.DedeUserID);
   const wi = nav.data.wbi_img;
   const imgKey = wi.img_url.split('/').pop().split('.')[0];
   const subKey = wi.sub_url.split('/').pop().split('.')[0];
@@ -186,7 +214,11 @@ async function fetchBiliSubs(bv, cookieFile) {
   const pj = await get('https://api.bilibili.com/x/player/wbi/v2?' + wbiQuery({ bvid: bv, cid }, imgKey, subKey));
   if (pj.code !== 0) throw new Error('player/wbi/v2 失败: ' + pj.message);
   const subs = ((pj.data || {}).subtitle || {}).subtitles || [];
-  if (!subs.length) return { cues: null, probe: 'B站返回字幕列表为空' };
+  if (!subs.length) {
+    // 双保险：nav 可能被 CDN 缓存成已登录，player 的 need_login_subtitle 才是刚刚的实况
+    if (pj.data && pj.data.need_login_subtitle === true) throw new LoginExpiredError(jar.DedeUserID);
+    return { cues: null, probe: 'B站返回字幕列表为空', mid: nav.data.mid };
+  }
 
   // 优先中文 AI 字幕，其次人工中文，再退英文
   const pick = subs.find((s) => s.lan === 'ai-zh')
@@ -196,16 +228,22 @@ async function fetchBiliSubs(bv, cookieFile) {
 
   const url = pick.subtitle_url.startsWith('//') ? 'https:' + pick.subtitle_url : pick.subtitle_url;
   const body = await (await fetch(url, { headers: H })).json();
+  // ❗字幕 JSON 取回失败（URL 过期 / 403 / 返回错误对象）必须报错，
+  //   不能 body.body||[] 得到空数组后说「该视频没有字幕」（2026-11-14 二次会审指出）。
+  //   注意：正常响应没有 code 字段（type/lang/body 这些），所以只在 code 存在且非 0 时才判错。
+  if ((body.code !== undefined && body.code !== 0) || !Array.isArray(body.body)) {
+    throw new Error(`字幕 JSON 拉取失败（code ${body.code ?? '?'}，${body.message || '没有 body'}）：${url}`);
+  }
   const cues = (body.body || [])
     .map((b) => ({ t: b.from, text: String(b.content || '').trim() }))
     .filter((c) => c.text);
-  return { cues, lang: pick.lan, kind: /^ai-/.test(pick.lan) ? 'auto' : 'manual' };
+  return { cues, lang: pick.lan, kind: /^ai-/.test(pick.lan) ? 'auto' : 'manual', mid: nav.data.mid };
 }
 
 function parseArgs(argv) {
   const o = {
     url: null, out: path.join(HERE, 'out'), cookiesFromBrowser: null, cookies: null,
-    frames: 60, height: 480, subsOnly: false, at: [],
+    frames: 60, height: 480, subsOnly: false, at: [], framesExplicit: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -213,10 +251,10 @@ function parseArgs(argv) {
     if (a === '--out') o.out = next();
     else if (a === '--cookies-from-browser') o.cookiesFromBrowser = next();
     else if (a === '--cookies') o.cookies = next();
-    else if (a === '--frames') o.frames = parseInt(next(), 10);
+    else if (a === '--frames') { o.frames = parseInt(next(), 10); o.framesExplicit = true; }
     else if (a === '--height') o.height = parseInt(next(), 10);
     else if (a === '--subs-only') o.subsOnly = true;
-    else if (a === '--at') o.at = next().split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--at') { o.at = next().split(',').map((s) => s.trim()).filter(Boolean); o.framesExplicit = true; }
     else if (a.startsWith('--')) throw new Error('未知参数: ' + a);
     else if (!o.url) o.url = a;
   }
@@ -228,8 +266,11 @@ async function main() {
   const o = parseArgs(process.argv.slice(2));
   const logAt = (d, msg) => fs.appendFileSync(path.join(d, 'run.log'), `\n[${new Date().toISOString()}] ${msg}\n`);
 
-  const bv = (o.url.match(/(BV[0-9A-Za-z]{10})/) || [])[1];
+  const bvMatch = o.url.match(/(BV[0-9A-Za-z]{10})/);
+  let bv = bvMatch ? bvMatch[1] : null;
   const isBili = /bilibili\.com|b23\.tv/i.test(o.url);
+  // 多 P 视频：?p=2 对应 P2；不写默认 P1
+  const pIdx = o.url.match(/[?&]p=(\d+)/) ? parseInt(o.url.match(/[?&]p=(\d+)/)[1], 10) : 1;
 
   const cookieArgs = [];
   if (o.cookiesFromBrowser) cookieArgs.push('--cookies-from-browser', o.cookiesFromBrowser);
@@ -259,10 +300,17 @@ async function main() {
   for (const f of fs.readdirSync(stage)) if (f.endsWith('.info.json')) infoFile = path.join(stage, f);
   if (!infoFile) {
     console.error('✗ 拿不到 info.json，看 run.log：' + log);
-    process.exit(2);
+    process.exit(1);
   }
   const info = JSON.parse(fs.readFileSync(infoFile, 'utf8'));
   const id = info.id || bv || 'video';
+  // ❗b23.tv 短链本身不含 BV：要等 yt-dlp 解析出 info.id / webpage_url 再补上，
+  //   否则下面的 B站登录自检和 wbi 取字幕会被整段跳过（2026-11-14 二次会审指出）。
+  if (!bv) {
+    bv = (String(info.id || '').match(/BV[0-9A-Za-z]{10}/) || [])[1]
+      || (String(info.webpage_url || '').match(/BV[0-9A-Za-z]{10}/) || [])[1]
+      || null;
+  }
 
   let dir = stage;
   if (path.basename(stage) !== id) {
@@ -284,21 +332,54 @@ async function main() {
   console.log(`· ${info.title}  (${meta.durationText || '?'})`);
 
   // ---- 2) 字幕：B站走自己的实现，其它站走 yt-dlp ----
-  let cues = null, subLang = null, subKind = null;
+  let cues = null, subLang = null, subKind = null, loginExpired = null;
+  // subError = 字幕链路本身失败（不能当成「视频没字幕」）；failed = 抽帧/下载失败
+  let subError = null, failed = null;
+  if (isBili && bv && !cookieFile) {
+    subError = '没有 cookies.txt（B站必须登录才能取字幕）';
+    console.log('· 没有 cookies.txt：B站未登录时不返回字幕。跑下面这条命令扫码（二维码会自动弹出）：');
+    console.log('  ' + LOGIN_CMD);
+  }
   if (isBili && bv && cookieFile) {
     console.log('· 取 B 站字幕（wbi 直连）…');
     try {
-      const r = await fetchBiliSubs(bv, cookieFile);
+      const r = await fetchBiliSubs(bv, cookieFile, pIdx);
       if (r && r.cues && r.cues.length) {
         cues = r.cues; subLang = r.lang; subKind = r.kind;
-        console.log(`  ✓ ${r.lang} 字幕 ${r.cues.length} 段`);
+        console.log(`  ✓ ${r.lang} 字幕 ${r.cues.length} 段（登录 UID ${r.mid}）`);
       } else {
-        console.log('  · 该视频没有字幕（B站返回空列表）');
-        meta.subtitleProbe = (r && r.probe) || 'no cookies';
+        console.log('  · 该视频确实没有字幕（登录态正常，B站返回空列表）');
+        meta.subtitleProbe = (r && r.probe) || 'B站返回字幕列表为空';
       }
     } catch (e) {
-      console.log('  ✗ 取字幕失败：' + e.message);
-      logAt(dir, 'bili subs error: ' + e.message);
+      if (e instanceof LoginExpiredError) {
+        logAt(dir, 'bili login expired: ' + e.message.replace(/\n/g, ' '));
+        if (!o.framesExplicit) {
+          // ❗默认模式在这里就退出：不能把上一次成功留下的 transcript.md / meta.json 留在目录里，
+          //   否则读取者会把它当成本次结果（2026-11-14 二次会审指出）。
+          let removed = false;
+          for (const f of ['transcript.md', 'meta.json']) {
+            const p = path.join(dir, f);
+            if (fs.existsSync(p)) { fs.rmSync(p, { force: true }); removed = true; }
+          }
+          if (removed) console.log('· 已删除上次留下的 transcript.md / meta.json（避免把旧结果当本次）');
+          throw e;
+        } // 默认目的是读内容，没字幕等于白跑 → 直接停
+        // 用户明确要了 --frames / --at：字幕缺失不该挡住画面，继续抽帧，
+        // 最后用退出码 2 标出「有画面但没字幕」，避免静默骗人。
+        loginExpired = e;
+        meta.login = 'expired';
+        console.log('\n⚠ ' + e.message.split('\n')[0]);
+        if (o.frames > 0 || o.at.length) console.log('  （你明确要了画面，继续抽帧；本次没有字幕）\n');
+        else console.log('  （--frames 0 且没有 --at：本次不抽帧，也没有字幕）\n');
+      } else {
+        // 网络 / 风控 / 字幕 JSON 失败：这不是「视频没字幕」，必须留下错误标记并以非 0 退出
+        subError = e.message;
+        meta.subtitleError = e.message;
+        console.log('  ✗ 取字幕失败：' + e.message);
+        console.log('    （这是取字幕失败，不代表视频没有字幕）');
+        logAt(dir, 'bili subs error: ' + e.message);
+      }
     }
   }
 
@@ -317,6 +398,12 @@ async function main() {
           cues = parseSrt(fs.readFileSync(path.join(dir, f), 'utf8'));
           subLang = lang; subKind = manual[lang] ? 'manual' : 'auto';
         }
+      }
+      // ❗info 里声明有字幕但 yt-dlp 没下到：这是失败，不能以「没字幕」exit 0 收尾
+      if (!cues || !cues.length) {
+        subError = subError || (st !== 0
+          ? `yt-dlp 字幕下载失败（exit ${st}）`
+          : `yt-dlp 没下到 ${lang} 字幕（info 里声明有）`);
       }
     }
   }
@@ -339,8 +426,17 @@ async function main() {
     fs.writeFileSync(path.join(dir, 'transcript.md'), lines.join('\n'), 'utf8');
     meta.transcript = { blocks: blocks.length, cues: cues.length };
     console.log(`· 字幕已整理：transcript.md（${blocks.length} 块）`);
-  } else if (!meta.subtitleProbe) {
-    console.log('· 没拿到字幕。B站视频需要 cookies.txt（跑 bili-login.py 生成）；非 B站视频见 run.log。');
+  } else {
+    // ❗本次没拿到字幕：旧 transcript.md 必须删掉，否则读取者会把上一次的结果当成本次
+    //   （2026-11-14 二次会审指出：登录失效 exit 2 但旧字幕还在目录里）。
+    const oldTranscript = path.join(dir, 'transcript.md');
+    if (fs.existsSync(oldTranscript)) {
+      fs.rmSync(oldTranscript, { force: true });
+      console.log('· 已删除上次留下的 transcript.md（本次没拿到字幕，避免读到旧字幕）');
+    }
+    if (!meta.subtitleProbe && !subError) {
+      console.log('· 没拿到字幕。B站视频需要 cookies.txt（跑 bili-login.py 生成）；非 B站视频见 run.log。');
+    }
   }
 
   // ---- 4) 下载视频（抽帧/--at 才需要） ----
@@ -354,12 +450,14 @@ async function main() {
     st = ytdlp([...common, '-f', `bv*[height<=${o.height}]+ba/bv*+ba/b`,
       '--merge-output-format', 'mp4', '-o', tmplFinal, o.url], runLog);
     logAt(dir, `video exit=${st}`);
+    if (st !== 0) failed = failed || `视频下载失败（yt-dlp exit ${st}）`;
     let best = 0;
     for (const f of fs.readdirSync(dir)) {
       if (!/\.(mp4|mkv|webm|flv)$/i.test(f)) continue;
       const sz = fs.statSync(path.join(dir, f)).size;
       if (sz > best) { best = sz; videoFile = path.join(dir, f); }
     }
+    if (!videoFile && !failed) failed = '下载命令成功，但目录里没有视频文件';
   }
 
   // ---- 5) 抽关键帧拼图 ----
@@ -377,16 +475,25 @@ async function main() {
     st = run(FFMPEG, ['-y', '-i', videoFile, '-vf', vf, '-frames:v', String(pages),
       '-q:v', '3', path.join(sheetDir, 'sheet-%02d.jpg')], runLog);
     logAt(dir, `sheets exit=${st}`);
-    for (let i = 0; i < N; i++) {
-      meta.frames.push({
-        n: i, t: +(i * interval).toFixed(1), tText: mmss(i * interval),
-        sheet: `sheets/sheet-${String(Math.floor(i / PER) + 1).padStart(2, '0')}.jpg`,
-        cell: `${Math.floor((i % PER) / COLS) + 1}行${(i % COLS) + 1}列`,
-      });
+    // ❗ffmpeg 失败时不能照旧往 meta.frames 里塞不存在的图片路径
+    if (st !== 0 || !fs.existsSync(path.join(sheetDir, 'sheet-01.jpg'))) {
+      failed = failed || `抽帧拼图失败（ffmpeg exit ${st}）`;
+    } else {
+      for (let i = 0; i < N; i++) {
+        meta.frames.push({
+          n: i, t: +(i * interval).toFixed(1), tText: mmss(i * interval),
+          sheet: `sheets/sheet-${String(Math.floor(i / PER) + 1).padStart(2, '0')}.jpg`,
+          cell: `${Math.floor((i % PER) / COLS) + 1}行${(i % COLS) + 1}列`,
+        });
+      }
     }
   }
 
   // ---- 6) --at：抽指定时间点的全分辨率单帧 ----
+  // 明确要了关键帧却没抽到：时长 ≤4 秒或时长缺失时上面的分支会跳过，不能静默 exit 0
+  if (wantFrames && !o.subsOnly && o.frames > 0 && meta.frames.length === 0 && !o.at.length && !failed) {
+    failed = `没有抽到关键帧（视频时长 ${info.duration ?? '未知'} 秒，≤4 秒或时长缺失）`;
+  }
   meta.stills = [];
   if (videoFile && o.at.length) {
     const stillDir = path.join(dir, 'frames');
@@ -395,8 +502,9 @@ async function main() {
       const sec = toSec(t);
       const name = `at-${mmss(sec).replace(/:/g, 'm')}s.jpg`;
       const out = path.join(stillDir, name);
-      run(FFMPEG, ['-y', '-ss', String(sec), '-i', videoFile, '-frames:v', '1', '-q:v', '2', out], runLog);
-      if (fs.existsSync(out)) meta.stills.push({ t: sec, file: `frames/${name}` });
+      const ast = run(FFMPEG, ['-y', '-ss', String(sec), '-i', videoFile, '-frames:v', '1', '-q:v', '2', out], runLog);
+      if (ast === 0 && fs.existsSync(out)) meta.stills.push({ t: sec, file: `frames/${name}` });
+      else failed = failed || `指定时间点抽帧失败（${t}）`;
     }
     if (meta.stills.length) console.log(`· 单帧已抽：${meta.stills.length} 张 → frames/`);
   }
@@ -417,6 +525,24 @@ async function main() {
   console.log('  · transcript.md  ' + (cues ? '有' : '无'));
   console.log('  · sheets/        ' + (meta.frames.length ? meta.frames.length + ' 帧拼图' : '无'));
   console.log('  · run.log        排错用');
+
+  if (loginExpired) {
+    console.error('\n✗ 登录失效：本次只有画面、没有字幕；按上面的命令扫码后重跑才有字幕。');
+    process.exit(2);
+  }
+  if (subError) {
+    console.error('\n✗ 字幕没拿到：' + subError);
+    console.error('  这是取字幕失败，不代表视频没有字幕。');
+  }
+  if (failed) console.error('\n✗ ' + failed);
+  if (subError || failed) process.exit(1);
 }
 
-main().catch((e) => { console.error('✗ ' + e.message); process.exit(1); });
+main().catch((e) => {
+  if (e instanceof LoginExpiredError) {
+    console.error('\n✗ ' + e.message);
+    process.exit(2);
+  }
+  console.error('✗ ' + e.message);
+  process.exit(1);
+});
