@@ -29,7 +29,7 @@ LLM 读不了视频流，只能降维。本工具走两条通道，**两条是�
 # 2) 扫码登录依赖（只在首次登录时需要），见下方「首次扫码登录」
 ```
 
-脚本会自动在 `D:\anaconda3\python.exe` 等常见位置找 Python；找不到时用环境变量 `PYTHON_PATH` 指定。
+脚本按 `PYTHON_PATH` → `E:\dsh\config\Python\pythoncore-3.15-64\python.exe` → `C:\Python313\python.exe` → `C:\Python312\python.exe` → PATH 里的 `python` 依次找解释器，所有候选都没有才报错。
 
 ## 用法
 
@@ -62,9 +62,15 @@ node watch-video.mjs "https://www.bilibili.com/video/BVxxxxxxxxxx"
 | 参数 | 说明 |
 |---|---|
 | `--frames 60` | 关键帧目标数（默认 60） |
+| `--scene` | 场景采样：按时间分槽，每槽取画面变化最强的一帧（默认是均匀抽帧） |
 | `--subs-only` | 只要字幕不下载视频，几秒完成 |
 | `--at 1:23,4:56` | 抽指定时间点的**全分辨率**单帧，用来看清画面小字 |
+| `--region x,y,w,h` | 配合 `--at`：按原始像素裁一块并放大，用来读界面/终端小字 |
 | `--height 480` | 下载画质上限（默认 480p，抽帧够用） |
+
+`--scene` 解决「快速演示、翻页、切窗口被均匀采样漏掉」：先用 `scdet` 扫一遍全片拿画面变化分（CPU 软解，不占显存），再按时间分槽、每槽挑最强变化点**之后 0.5 秒**的落定画面（直接取峰值常会拿到转场中间态）。覆盖不会变差——`meta.sampling.maxGap` 记着相邻两帧的最大间隔，上界是 2×时长/帧数。切点少于 4 个会自动回退均匀抽帧（`mode: "uniform-fallback"`）。代价是多一次全片解码（1080p 约 23 倍速），且逐点 seek 抽 60 张缩略图，比默认慢几秒。静态画面占满整槽时，相邻槽可能选出近似的帧——解释类、PPT 类视频建议仍用默认均匀抽帧。
+
+`--region` 只作用于 `--at`；坐标会按实际帧尺寸夹紧并对齐到偶数（yuv420p 要求），放大后最长边封顶 1600。
 
 产出在 `out/<BV号>/`：`transcript.md`、`sheets/sheet-NN.jpg`、`meta.json`、`run.log`。
 
@@ -77,6 +83,24 @@ node watch-video.mjs "https://www.bilibili.com/video/BVxxxxxxxxxx"
 | 2 | B站登录态失效（只有这一种情况用 2；显式带 `--frames` / `--at` 时会继续抽帧，但最后仍以 2 结束，`meta.json` 标 `login: "expired"`） |
 
 本次没拿到字幕时会删掉目录里上一次留下的 `transcript.md`，避免把旧字幕当成本次结果。
+
+## 在 DSH 沙箱 / 只读目录里跑
+
+`watch-video.mjs` 常被当作 DSH skill 用（`~/.dsh/skills/video-digest` 是指向本仓库的 junction）。
+DSH 的 `workspace-write` 沙箱会把 skill 目录当成**只读资源**，于是脚本自己的 `.tmp/` 建不出来、
+复制 `cookies.txt` 给 yt-dlp 时直接 EPERM（`copyfile ... 访问被拒绝`）—— 整个目录连新建子目录都被拒。
+以前只能把 `watch-video.mjs` + `bin/` + `pylibs/` 整棵复制到别处再跑，麻烦，还容易跑错版本。
+
+现在脚本会先挑**第一个真能写**的目录（`mkdir` 之后写一个探针文件验证，不是靠猜），候选链：
+
+| 用途 | 候选顺序 |
+|---|---|
+| 临时目录 | `$VIDEO_DIGEST_TMPDIR` → `<脚本目录>/.tmp` → `<当前目录>/.video-digest-tmp` |
+| 输出根 | `--out` → `$VIDEO_DIGEST_OUT` → `<脚本目录>/out` → `<当前目录>/.video-digest-out` |
+
+规则：**显式指定的位置**（环境变量或 `--out`）不可写就直接报错退出，不会偷偷改道；
+只有**默认位置**才逐级降级，降级时一定打印一行 `· 临时目录的默认位置不可写，改用 <实际路径>`。
+所以沙箱下照常一条命令就能跑，产出落在当前工作区，看那行提示就知道去哪找。
 
 ## 已知限制
 

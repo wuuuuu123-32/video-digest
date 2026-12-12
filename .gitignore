@@ -6,6 +6,9 @@ bili-refresh-token.txt
 out/
 .tmp/
 frames/
+# 沙箱下降级目录（脚本目录只读时，临时与产出落到当前工作区）
+.video-digest-tmp/
+.video-digest-out/
 
 # 第三方依赖（体积大、可重新下载，见 README 的安装部分）
 bin/yt-dlp
@@ -17,3 +20,9 @@ __pycache__/
 *.pyc
 node_modules/
 *.info.json
+
+# 本地调试残留（自测脚本与批量日志，不进仓库）
+_at*.log
+_batch*.log
+_t*.mjs
+_*.tmp

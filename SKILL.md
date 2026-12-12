@@ -26,7 +26,7 @@ description: 把视频（尤其 B站）降维成 agent 能读的材料——字�
 ## 怎么跑
 
 ```powershell
-node D:\dsh\config\video-digest\watch-video.mjs "<视频链接>"
+node E:\dsh\config\video-digest\watch-video.mjs "<视频链接>"
 ```
 
 参数：
@@ -34,18 +34,28 @@ node D:\dsh\config\video-digest\watch-video.mjs "<视频链接>"
 | 参数 | 说明 |
 |---|---|
 | `--frames 60` | 关键帧目标数（默认 60）。2~3 分钟视频用 24~40 足够 |
+| `--scene` | 场景采样：每槽取画面变化最强点之后 0.5 秒的落定帧，快速演示/翻页/切窗口不会被均匀采样漏掉 |
 | `--subs-only` | 只要字幕不下载视频，几秒完成 |
 | `--at 1:23,4:56` | 抽指定时间点的**全分辨率**单帧，用来看清画面小字 |
+| `--region x,y,w,h` | 配合 `--at`：裁一块并放大，用来读界面/终端里的小字 |
 | `--height 480` | 下载画质上限（默认 480p，抽帧够用） |
 
-产出在 `D:\dsh\config\video-digest\out\<BV号>\`：`transcript.md`、`sheets/sheet-NN.jpg`、`meta.json`、`run.log`。
+产出在 `E:\dsh\config\video-digest\out\<BV号>\`：`transcript.md`、`sheets/sheet-NN.jpg`、`meta.json`、`run.log`。
+
+❗**沙箱下不用再复制整棵目录**：本文件在 `~/.dsh/skills/video-digest`（junction 指过来），
+`workspace-write` 时 DSH 把 skill 目录当只读资源，`.tmp\` 和 `out\` 都写不进去。
+脚本会自动降级（临时目录 → `<cwd>\.video-digest-tmp`，输出 → `<cwd>\.video-digest-out`），
+降级时会打印一行 `· …默认位置不可写，改用 <实际路径>`，**去那个路径找产出**，不要以为失败了。
 
 ## 拿到产出后怎么做
 
 1. `read` 读 `transcript.md` —— 主体内容
 2. 用 `read_image` 逐张看 `sheets/*.jpg` —— **必须看**，用来校正字幕错字、抓画面上的数字 / 包名 / 代码 / 界面
-3. 拼图看不清的细节 → 看 `meta.json` 的 `frames` 定位时间点 → `--at <时间点>` 抽全分辨率单帧再看
-4. 给结论时区分「口播说的」和「画面写的」；专有名词以**画面**为准
+3. 拼图看不清的细节 → 看 `meta.json` 的 `frames` 定位时间点 → `--at <时间点>` 抽全分辨率单帧再看；
+   如果是**界面/终端里的小字**（不是整屏），加 `--region x,y,w,h` 按原始像素裁一块并放大，比全屏单帧清楚得多
+4. 演示类视频（快速翻页、频繁切窗口、直播切片）直接用 `--scene`：均匀采样会漏掉一闪而过的关键画面。
+   `meta.sampling.mode` 为 `scene` 时看 `maxGap` 判断最大盲区；`uniform-fallback` 表示切点太少已回退
+5. 给结论时区分「口播说的」和「画面写的」；专有名词以**画面**为准
 
 ## 硬规则（踩过的坑，别重踩）
 
@@ -67,6 +77,8 @@ node D:\dsh\config\video-digest\watch-video.mjs "<视频链接>"
   - 子进程 stdout/stderr 全部写文件句柄（受限令牌下 node 开不了管道）
   - 所有子进程的 `TEMP/TMP` 被改到脚本的 `.tmp\`（沙箱给的 `%TEMP%` 是 `...\Temp\dsh-xxxxxx`，**拒绝访问**）
   - yt-dlp 用 `-P temp:`，且 `--cookies` 指向一份**副本**（yt-dlp 会回写 cookie jar，还会加 CRLF）
+- ❗**skill 目录只读时别复制整棵目录**：以前的做法是把 `watch-video.mjs` + `bin\` + `pylibs\` 复制到别处再跑，
+  现在脚本自己降级到当前工作区（见「怎么跑」）。复制那一份只会让你改完源码忘了同步、跑到旧版本
 - 抽帧完成后视频会自动删除（省空间）。要 `--at` 重抽，重跑一遍即可
 
 ## cookie 过期怎么办（约 1 个月一次）
@@ -74,7 +86,7 @@ node D:\dsh\config\video-digest\watch-video.mjs "<视频链接>"
 直接跑（依赖路径已内置，不用再设 PYTHONPATH）：
 
 ```powershell
-& D:\anaconda3\python.exe D:\dsh\config\video-digest\bili-login.py
+& python E:\dsh\config\video-digest\bili-login.py
 ```
 
 **二维码会自动以置顶窗口弹到桌面**，手机 B站 App 扫码确认即可；窗口里的状态会跟着变（等待扫码 / 已扫码 / 登录成功）。

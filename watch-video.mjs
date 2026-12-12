@@ -15,8 +15,15 @@
  *   b. 沙箱塞给子进程的 %TEMP% 是 `...\Temp\dsh-xxxxxx`，**拒绝访问**
  *      （PyInstaller 单文件 exe 起不来、pip 装不了、yt-dlp 复制 cookie 库失败，全是这个原因）。
  *      所以所有子进程统一改用本脚本的 .tmp/。yt-dlp 另外还要 `-P temp:` 兜底。
+ *   b2. ❗本脚本同时是一个 DSH skill 的目录（~/.dsh/skills/video-digest 是指向它的 junction）：
+ *      在 workspace-write 沙箱下整个目录只读，`.tmp/` 建不出来、复制 cookies 直接 EPERM。
+ *      所以临时目录与输出目录都按「候选链」挑第一个真能写的（见 pickDir / canWriteDir）：
+ *        临时：$VIDEO_DIGEST_TMPDIR → <script>/.tmp → <cwd>/.video-digest-tmp
+ *        输出：--out → $VIDEO_DIGEST_OUT → <script>/out → <cwd>/.video-digest-out
+ *      显式来源不可写就报错退出（不静默改道），只有默认来源才逐级降级，且降级时打印实际路径。
+ *      这样沙箱下不必再把 script+bin+pylibs 整棵复制到别处。
  *   c. 官方 yt-dlp.exe 是 PyInstaller onefile，必须先解压到 temp → 在 a/b 两条下必然失败。
- *      改用 zipapp 形态（bin/yt-dlp，纯源码 zip，原地 import）+ anaconda Python。
+ *      改用 zipapp 形态（bin/yt-dlp，纯源码 zip，原地 import）+ 本机 Python（候选见 findPython）。
  *
  * ❗B站字幕必须自己实现（2026-10-12 实测结论）：
  *   - B站不登录拿不到任何字幕；登录后 **yt-dlp 依然拿不到**（报 subtitles=[]/automatic_captions=[]）。
@@ -29,13 +36,16 @@
  *
  * 用法：
  *   node watch-video.mjs <url> [选项]
- *     --out <dir>                 输出根目录，默认 <script>/out
+ *     --out <dir>                 输出根目录，默认 <script>/out（不可写时按 b2 的候选链降级）
+ *                                 env VIDEO_DIGEST_OUT / VIDEO_DIGEST_TMPDIR 可覆盖临时与输出根
  *     --cookies <file>            默认自动用 <script>/cookies.txt（bili-login.py 生成）
  *     --cookies-from-browser <e>  edge / chrome / firefox
  *     --frames <n>                关键帧目标数，默认 60（0 = 不抽帧）
  *     --height <n>                下载分辨率上限，默认 480
  *     --subs-only                 只下字幕，不下载视频
  *     --at <t1,t2,...>            额外抽这些时间点的全分辨率单帧，支持 90 或 1:30
+ *     --scene                     场景采样：按时间分槽，每槽取画面变化最强的一帧（默认关）
+ *     --region <x,y,w,h>          配合 --at：按原始像素裁一块并放大，用来读界面/终端小字
  *   产出：<out>/<id>/meta.json, transcript.md, sheets/sheet-NN.jpg, frames/, run.log
  */
 
@@ -53,7 +63,7 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 //   %TEMP%\_MEIxxxx，在受限令牌下必然报 `[PYI-xxxxx:ERROR] Failed to create parent
 //   directory structure.`（2026-10-12 实测，改 TEMP 环境变量也救不回来）。
 function findPython() {
-  for (const p of [process.env.PYTHON_PATH, 'D:\\anaconda3\\python.exe',
+  for (const p of [process.env.PYTHON_PATH, 'E:\\dsh\\config\\Python\\pythoncore-3.15-64\\python.exe',
     'C:\\Python313\\python.exe', 'C:\\Python312\\python.exe']) {
     if (p && fs.existsSync(p)) return p;
   }
@@ -67,17 +77,64 @@ function getYtdlpInvoker() {
   return { exe: 'yt-dlp', prefix: [], label: 'yt-dlp (PATH)' };
 }
 function findFfmpeg() {
-  for (const p of ['D:\\ffmpeg-8.0.1-essentials_build\\bin\\ffmpeg.exe', 'C:\\ffmpeg\\bin\\ffmpeg.exe']) {
+  for (const p of ['E:\\ffmpeg-8.0.1-essentials_build\\bin\\ffmpeg.exe', 'C:\\ffmpeg\\bin\\ffmpeg.exe']) {
     if (fs.existsSync(p)) return p;
   }
   return 'ffmpeg';
 }
 const INV = getYtdlpInvoker();
 const FFMPEG = process.env.FFMPEG_PATH || findFfmpeg();
+// --region 裁剪前要知道真实像素尺寸：yt-dlp 的 info.width 是源片尺寸，下载上限 480p 后
+// 实际帧可能更小，用源尺寸夹会越界（crop 直接报错）。ffprobe 与 ffmpeg 同目录。
+function findFfprobe() {
+  if (process.env.FFPROBE_PATH && fs.existsSync(process.env.FFPROBE_PATH)) return process.env.FFPROBE_PATH;
+  const near = path.join(path.dirname(FFMPEG), 'ffprobe.exe');
+  return fs.existsSync(near) ? near : 'ffprobe';
+}
+const FFPROBE = findFfprobe();
+function probeSize(videoFile) {
+  const out = path.join(TMPDIR_LOCAL, `ffprobe-${process.pid}.txt`);
+  fs.rmSync(out, { force: true });
+  const st = run(FFPROBE, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height',
+    '-of', 'csv=p=0', videoFile], out);
+  if (st !== 0 || !fs.existsSync(out)) return null;
+  const m = fs.readFileSync(out, 'utf8').match(/(\d+)\s*,\s*(\d+)/);
+  fs.rmSync(out, { force: true });
+  return m ? { w: +m[1], h: +m[2] } : null;
+}
 
-// ❗所有子进程统一用脚本自己的 .tmp/，理由见文件头 b。
-const TMPDIR_LOCAL = path.join(HERE, '.tmp');
-fs.mkdirSync(TMPDIR_LOCAL, { recursive: true });
+// ❗所有子进程统一用 TMPDIR_LOCAL（平时就是脚本的 .tmp/，沙箱下会降级），理由见文件头 b。
+// ── 可写目录选择（2026-12-12）──────────────────────────────────────────────
+// 本脚本同时是一个 DSH skill 的目录（~/.dsh/skills/video-digest 是指向它的 junction）。
+// 在 workspace-write 沙箱下，skill 目录被当成只读资源：`.tmp/` 建不出来，复制 cookies
+// 直接 EPERM（copyfile ... 访问被拒绝），以前只能把整棵 bin/pylibs 复制到别处再跑。
+// 现在按候选链挑第一个**真的能写**（mkdir + 写探针）的目录；换了位置一定打印一行，
+// 显式指定的位置（环境变量 / --out）不可写就直接报错退出，不静默改道。
+function canWriteDir(d) {
+  try {
+    fs.mkdirSync(d, { recursive: true });
+    const probe = path.join(d, `.wprobe-${process.pid}`);
+    fs.writeFileSync(probe, 'ok');
+    fs.rmSync(probe, { force: true });
+    return true;
+  } catch { return false; }
+}
+/** candidates 按优先级排列；第一个命中的就返回，后续候选不再尝试 */
+function pickDir(candidates, label) {
+  for (let i = 0; i < candidates.length; i++) {
+    const d = candidates[i];
+    if (!d) continue;
+    if (canWriteDir(d)) {
+      if (i > 0) console.error(`· ${label}的默认位置不可写，改用 ${d}`);
+      return d;
+    }
+  }
+  console.error(`✗ 找不到可写的${label}，试过：\n  ${candidates.filter(Boolean).join('\n  ')}`);
+  process.exit(1);
+}
+const TMPDIR_LOCAL = process.env.VIDEO_DIGEST_TMPDIR
+  ? pickDir([process.env.VIDEO_DIGEST_TMPDIR], '临时目录 VIDEO_DIGEST_TMPDIR')
+  : pickDir([path.join(HERE, '.tmp'), path.join(process.cwd(), '.video-digest-tmp')], '临时目录');
 
 /** 跑外部程序，stdout/stderr 写进 log 文件（不建管道，绕开沙箱限制） */
 function run(exe, args, logFile) {
@@ -242,8 +299,9 @@ async function fetchBiliSubs(bv, cookieFile, pIdx = 1) {
 
 function parseArgs(argv) {
   const o = {
-    url: null, out: path.join(HERE, 'out'), cookiesFromBrowser: null, cookies: null,
+    url: null, out: null, cookiesFromBrowser: null, cookies: null,
     frames: 60, height: 480, subsOnly: false, at: [], framesExplicit: false,
+    scene: false, region: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -255,15 +313,89 @@ function parseArgs(argv) {
     else if (a === '--height') o.height = parseInt(next(), 10);
     else if (a === '--subs-only') o.subsOnly = true;
     else if (a === '--at') { o.at = next().split(',').map((s) => s.trim()).filter(Boolean); o.framesExplicit = true; }
+    else if (a === '--scene') o.scene = true;
+    else if (a === '--region') o.region = next();
     else if (a.startsWith('--')) throw new Error('未知参数: ' + a);
     else if (!o.url) o.url = a;
   }
   if (!o.url) throw new Error('缺少 URL');
+  if (o.region !== null) {
+    const r = String(o.region).split(',').map((s) => Number(s.trim()));
+    // 只接受 4 个非负整数：越界/奇数在抽帧前按真实尺寸夹紧并对齐到偶数（yuv420p 要求）
+    if (r.length !== 4 || r.some((n) => !Number.isFinite(n) || n < 0) || r[2] < 2 || r[3] < 2) {
+      throw new Error('--region 需要 "x,y,w,h" 四个非负数，且 w、h ≥ 2（例：--region 120,80,800,300）');
+    }
+    if (!o.at.length) throw new Error('--region 只作用于 --at 指定的时间点，请同时给 --at（例：--at 1:30 --region 120,80,800,300）');
+    o.region = r;
+  }
   return o;
+}
+
+/** 场景采样：先在全片上按固定采样率跑 scdet，拿每一帧的「画面变化分」；再按时间分 N 个槽，
+ *  每槽取分最高的一帧（分太低就取槽中点）。这样既保住均匀覆盖（相邻采样间隔上界 ≤ 2×D/N），
+ *  又让采样点尽量落在切点上，快速演示/翻页不会被均匀采样漏掉。
+ *  ❗不把切点时间乘 fps 换算成帧号：VFR、29.97 上会错位（2026-11-14 会审的反例）。
+ *  这里只按时间 seek，帧号完全不参与。 */
+function sampleScenes(videoFile, D, N) {
+  const probeLog = path.join(TMPDIR_LOCAL, `scene-probe-${process.pid}.log`);
+  fs.rmSync(probeLog, { force: true });
+  // 长视频降采样：2 小时按 1fps 也只有 7200 帧元数据；短片的切点不会因为 2fps 丢掉
+  const probeFps = D > 1200 ? 1 : 2;
+  const st = run(FFMPEG, ['-hide_banner', '-nostats', '-i', videoFile,
+    '-vf', `fps=${probeFps},scdet=threshold=8,metadata=mode=print:file=-`,
+    '-an', '-f', 'null', '-'], probeLog);
+  if (st !== 0 || !fs.existsSync(probeLog)) return null;
+
+  const samples = [];
+  let cur = null;
+  for (const line of fs.readFileSync(probeLog, 'utf8').split(/\r?\n/)) {
+    const f = line.match(/^frame:\s*\d+\s+pts:\s*\d+\s+pts_time:\s*([\d.]+)/);
+    if (f) { cur = { t: parseFloat(f[1]), score: 0 }; continue; }
+    const s = line.match(/^lavfi\.scd\.score=([\d.]+)/);
+    if (s && cur) { cur.score = parseFloat(s[1]); samples.push(cur); cur = null; }
+  }
+  fs.rmSync(probeLog, { force: true });
+  if (samples.length < 2) return null;
+
+  const slot = D / N;
+  const picked = [];
+  let idx = 0, hit = 0;
+  for (let i = 0; i < N; i++) {
+    const a = i * slot, b = (i + 1) * slot;
+    while (idx < samples.length && samples[idx].t < a) idx++;
+    let best = null;
+    for (let j = idx; j < samples.length; j++) {
+      if (i < N - 1 ? samples[j].t >= b : samples[j].t > D) break;
+      if (!best || samples[j].score > best.score) best = samples[j];
+    }
+    // 变化最大的那一帧常常是转场中间态（半透明、元素还没落位）。往后让 0.5s 取落定后的画面，
+    // 但不越出本槽——实测解释类视频直接取峰值会拿到一堆半截动画（2026-11-14 对比 BV1WtWQ6EE99）。
+    if (best && best.score >= 2) {
+      const t = Math.min(best.t + 0.5, b - 0.05, D - 0.05);
+      picked.push({ t, score: best.score });
+      hit++;
+    } else picked.push({ t: Math.min((a + b) / 2, D - 0.05), score: 0 });
+  }
+  // 相邻槽可能都落在同一条切点附近：20ms 内视为重复，避免同一画面占两格
+  const times = [];
+  for (const p of picked) if (!times.length || p.t - times[times.length - 1] >= 0.2) times.push(p.t);
+  if (!times.length) return null;
+
+  let maxGap = times[0];
+  for (let i = 1; i < times.length; i++) maxGap = Math.max(maxGap, times[i] - times[i - 1]);
+  maxGap = Math.max(maxGap, D - times[times.length - 1]);
+  return { times, probeFps, samples: samples.length, hit, maxGap };
 }
 
 async function main() {
   const o = parseArgs(process.argv.slice(2));
+  // 输出根：--out（显式，不可写即失败）→ VIDEO_DIGEST_OUT → <脚本>/out → <cwd>/.video-digest-out
+  // 后两级是为沙箱准备的：skill 目录被当只读时输出落到当前工作区，而不是让整条链路失败。
+  o.out = o.out
+    ? pickDir([o.out], '输出目录 --out')
+    : process.env.VIDEO_DIGEST_OUT
+      ? pickDir([process.env.VIDEO_DIGEST_OUT], '输出目录 VIDEO_DIGEST_OUT')
+      : pickDir([path.join(HERE, 'out'), path.join(process.cwd(), '.video-digest-out')], '输出目录');
   const logAt = (d, msg) => fs.appendFileSync(path.join(d, 'run.log'), `\n[${new Date().toISOString()}] ${msg}\n`);
 
   const bvMatch = o.url.match(/(BV[0-9A-Za-z]{10})/);
@@ -307,8 +439,11 @@ async function main() {
   // ❗b23.tv 短链本身不含 BV：要等 yt-dlp 解析出 info.id / webpage_url 再补上，
   //   否则下面的 B站登录自检和 wbi 取字幕会被整段跳过（2026-11-14 二次会审指出）。
   if (!bv) {
-    bv = (String(info.id || '').match(/BV[0-9A-Za-z]{10}/) || [])[1]
-      || (String(info.webpage_url || '').match(/BV[0-9A-Za-z]{10}/) || [])[1]
+    // ❗正则没有捕获组，必须取 [0]：写成 [1] 会恒为 undefined，短链（b23.tv）就永远取不到 BV，
+    //   下面的 B站登录自检和 wbi 取字幕被整段跳过，却只打印一句「没拿到字幕，需要 cookies.txt」
+    //   —— cookies 明明是好的，看起来像视频没字幕（2026-12-07 实测踩到）。
+    bv = (String(info.id || '').match(/BV[0-9A-Za-z]{10}/) || [])[0]
+      || (String(info.webpage_url || '').match(/BV[0-9A-Za-z]{10}/) || [])[0]
       || null;
   }
 
@@ -467,24 +602,75 @@ async function main() {
     const N = Math.min(o.frames, Math.max(4, Math.floor(D / 2)));
     const interval = D / N;
     const COLS = 4, ROWS = 3, PER = COLS * ROWS;
-    const pages = Math.ceil(N / PER);
     const sheetDir = path.join(dir, 'sheets');
     fs.mkdirSync(sheetDir, { recursive: true });
-    console.log(`· 抽帧：约每 ${interval.toFixed(1)}s 一帧，${N} 帧 → ${pages} 张拼图`);
-    const vf = `fps=${(1 / interval).toFixed(6)},scale=400:-2,tile=${COLS}x${ROWS}:padding=4:color=white`;
-    st = run(FFMPEG, ['-y', '-i', videoFile, '-vf', vf, '-frames:v', String(pages),
-      '-q:v', '3', path.join(sheetDir, 'sheet-%02d.jpg')], runLog);
-    logAt(dir, `sheets exit=${st}`);
-    // ❗ffmpeg 失败时不能照旧往 meta.frames 里塞不存在的图片路径
-    if (st !== 0 || !fs.existsSync(path.join(sheetDir, 'sheet-01.jpg'))) {
-      failed = failed || `抽帧拼图失败（ffmpeg exit ${st}）`;
-    } else {
-      for (let i = 0; i < N; i++) {
-        meta.frames.push({
-          n: i, t: +(i * interval).toFixed(1), tText: mmss(i * interval),
-          sheet: `sheets/sheet-${String(Math.floor(i / PER) + 1).padStart(2, '0')}.jpg`,
-          cell: `${Math.floor((i % PER) / COLS) + 1}行${(i % COLS) + 1}列`,
+
+    let scenePicked = null;
+    if (o.scene) {
+      console.log('· 场景探测（scdet 全片扫描，CPU 软解）…');
+      scenePicked = sampleScenes(videoFile, D, N);
+      if (!scenePicked) console.log('  · 探测不可用，回退均匀抽帧');
+      else logAt(dir, `scene probe: samples=${scenePicked.samples} hit=${scenePicked.hit} maxGap=${scenePicked.maxGap.toFixed(1)}`);
+    }
+
+    if (scenePicked) {
+      // 逐点按时间 seek 抽 400px 缩略图（不碰帧号，VFR 也准），再拼成 4×3
+      const selDir = path.join(TMPDIR_LOCAL, `scene-${process.pid}`);
+      fs.rmSync(selDir, { recursive: true, force: true });
+      fs.mkdirSync(selDir, { recursive: true });
+      const written = [];
+      for (const t of scenePicked.times) {
+        const file = path.join(selDir, `sel-${String(written.length + 1).padStart(4, '0')}.jpg`);
+        const ast = run(FFMPEG, ['-y', '-ss', t.toFixed(3), '-i', videoFile, '-frames:v', '1',
+          '-vf', 'scale=400:-2', '-q:v', '3', file], runLog);
+        if (ast === 0 && fs.existsSync(file)) written.push(t);
+      }
+      const pages = Math.ceil(written.length / PER);
+      if (pages > 0) {
+        st = run(FFMPEG, ['-y', '-framerate', '1', '-start_number', '1', '-i', path.join(selDir, 'sel-%04d.jpg'),
+          '-vf', `tile=${COLS}x${ROWS}:padding=4:color=white`, '-frames:v', String(pages),
+          '-q:v', '3', path.join(sheetDir, 'sheet-%02d.jpg')], runLog);
+      } else st = 1;
+      fs.rmSync(selDir, { recursive: true, force: true });
+      logAt(dir, `scene sheets exit=${st}`);
+      if (st !== 0 || !fs.existsSync(path.join(sheetDir, 'sheet-01.jpg'))) {
+        failed = failed || `场景抽帧失败（ffmpeg exit ${st}）`;
+      } else {
+        written.forEach((t, i) => {
+          meta.frames.push({
+            n: i, t: +t.toFixed(1), tText: mmss(t),
+            sheet: `sheets/sheet-${String(Math.floor(i / PER) + 1).padStart(2, '0')}.jpg`,
+            cell: `${Math.floor((i % PER) / COLS) + 1}行${(i % COLS) + 1}列`,
+          });
         });
+        meta.sampling = {
+          mode: 'scene', slots: N, probeFps: scenePicked.probeFps,
+          samples: scenePicked.samples, hitCuts: scenePicked.hit,
+          maxGap: +scenePicked.maxGap.toFixed(1),
+        };
+        console.log(`· 场景采样：${written.length} 帧（切点命中 ${scenePicked.hit}）→ ${pages} 张拼图，最大盲区 ${scenePicked.maxGap.toFixed(1)}s`);
+      }
+    } else {
+      console.log(`· 抽帧：约每 ${interval.toFixed(1)}s 一帧，${N} 帧 → ${Math.ceil(N / PER)} 张拼图`);
+      const vf = `fps=${(1 / interval).toFixed(6)},scale=400:-2,tile=${COLS}x${ROWS}:padding=4:color=white`;
+      st = run(FFMPEG, ['-y', '-i', videoFile, '-vf', vf, '-frames:v', String(Math.ceil(N / PER)),
+        '-q:v', '3', path.join(sheetDir, 'sheet-%02d.jpg')], runLog);
+      logAt(dir, `sheets exit=${st}`);
+      // ❗ffmpeg 失败时不能照旧往 meta.frames 里塞不存在的图片路径
+      if (st !== 0 || !fs.existsSync(path.join(sheetDir, 'sheet-01.jpg'))) {
+        failed = failed || `抽帧拼图失败（ffmpeg exit ${st}）`;
+      } else {
+        for (let i = 0; i < N; i++) {
+          meta.frames.push({
+            n: i, t: +(i * interval).toFixed(1), tText: mmss(i * interval),
+            sheet: `sheets/sheet-${String(Math.floor(i / PER) + 1).padStart(2, '0')}.jpg`,
+            cell: `${Math.floor((i % PER) / COLS) + 1}行${(i % COLS) + 1}列`,
+          });
+        }
+        meta.sampling = {
+          mode: o.scene ? 'uniform-fallback' : 'uniform',
+          interval: +interval.toFixed(2), maxGap: +interval.toFixed(2),
+        };
       }
     }
   }
@@ -498,12 +684,32 @@ async function main() {
   if (videoFile && o.at.length) {
     const stillDir = path.join(dir, 'frames');
     fs.mkdirSync(stillDir, { recursive: true });
+    let regionVf = null;
+    if (o.region) {
+      const size = probeSize(videoFile);
+      let [rx, ry, rw, rh] = o.region;
+      if (size) {
+        // 夹到画面内，再对齐到偶数：yuv420p 的色度是 2×2 采样，奇数宽高/坐标会让编码器拒收
+        rx = Math.min(rx, size.w - 2); ry = Math.min(ry, size.h - 2);
+        rw = Math.min(rw, size.w - rx); rh = Math.min(rh, size.h - ry);
+      }
+      rx -= rx % 2; ry -= ry % 2;
+      rw = Math.max(2, rw - (rw % 2)); rh = Math.max(2, rh - (rh % 2));
+      const outW = Math.min(1600, Math.max(800, rw * 2));
+      regionVf = `crop=${rw}:${rh}:${rx}:${ry},scale=${outW}:-2:flags=lanczos`;
+      logAt(dir, `region: want=${o.region.join(',')} use=${rx},${ry},${rw},${rh}${size ? '' : '（ffprobe 不可用，未按实际尺寸夹紧）'}`);
+      console.log(`· 裁切读字：${rw}×${rh} @ (${rx},${ry})，放大到 ${outW} 宽`);
+    }
     for (const t of o.at) {
       const sec = toSec(t);
-      const name = `at-${mmss(sec).replace(/:/g, 'm')}s.jpg`;
+      const base = `at-${mmss(sec).replace(/:/g, 'm')}s`;
+      const name = `${base}${o.region ? '-region' : ''}.jpg`;
       const out = path.join(stillDir, name);
-      const ast = run(FFMPEG, ['-y', '-ss', String(sec), '-i', videoFile, '-frames:v', '1', '-q:v', '2', out], runLog);
-      if (ast === 0 && fs.existsSync(out)) meta.stills.push({ t: sec, file: `frames/${name}` });
+      const args = ['-y', '-ss', String(sec), '-i', videoFile, '-frames:v', '1'];
+      if (regionVf) args.push('-vf', regionVf);
+      args.push('-q:v', '2', out);
+      const ast = run(FFMPEG, args, runLog);
+      if (ast === 0 && fs.existsSync(out)) meta.stills.push({ t: sec, file: `frames/${name}`, ...(regionVf ? { region: o.region } : {}) });
       else failed = failed || `指定时间点抽帧失败（${t}）`;
     }
     if (meta.stills.length) console.log(`· 单帧已抽：${meta.stills.length} 张 → frames/`);
