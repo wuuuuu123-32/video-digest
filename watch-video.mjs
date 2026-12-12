@@ -400,7 +400,7 @@ async function main() {
 
   const bvMatch = o.url.match(/(BV[0-9A-Za-z]{10})/);
   let bv = bvMatch ? bvMatch[1] : null;
-  const isBili = /bilibili\.com|b23\.tv/i.test(o.url);
+  const isBili = /bilibili\.com|b23\.tv|bili2233\.cn/i.test(o.url);
   // 多 P 视频：?p=2 对应 P2；不写默认 P1
   const pIdx = o.url.match(/[?&]p=(\d+)/) ? parseInt(o.url.match(/[?&]p=(\d+)/)[1], 10) : 1;
 
